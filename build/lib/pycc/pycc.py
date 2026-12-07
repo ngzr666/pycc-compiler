@@ -16,7 +16,7 @@ import tempfile
 import tokenize
 import sysconfig
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 DESCRIPTION = "Compile python to ELF (Only Termux)"
 
 RED = '\033[91m'
@@ -290,12 +290,84 @@ def build_so_bootstrap(sibling_names, entry_basename):
     return '\n'.join(lines) + '\n'
 
 
-def build_registry_source(sibling_names):
+def build_exe_bootstrap(pkg_name, entry_basename, has_init_sibling):
+    """Code prepended to the embedded entry module of a bundled executable.
+
+    Sibling modules are registered in inittab (by the registry C file), so
+    plain ``import name`` works.  This bootstrap also sets package context so
+    relative imports (``from .foo import bar``) work when the bundle is a
+    package.
+    """
+    lines = [
+        "import sys as _pycc_sys",
+        "import types as _pycc_types",
+        "",
+        f"__package__ = {pkg_name!r}",
+        "__path__ = []",
+    ]
+
+    if entry_basename == '__init__':
+        # The entry IS the package module.
+        lines += [
+            f"_pycc_sys.modules.setdefault({pkg_name!r}, _pycc_sys.modules[__name__])",
+            f"_pycc_sys.modules.setdefault({(pkg_name + '.__init__')!r}, _pycc_sys.modules[__name__])",
+        ]
+    else:
+        if has_init_sibling:
+            # Load the real package __init__ if it exists.
+            lines += [
+                f"if {pkg_name!r} not in _pycc_sys.modules:",
+                f"    try:",
+                f"        __import__({(pkg_name + '.__init__')!r})",
+                f"        _init_mod = _pycc_sys.modules.get({(pkg_name + '.__init__')!r})",
+                f"        if _init_mod is not None:",
+                f"            _pycc_sys.modules.setdefault({pkg_name!r}, _init_mod)",
+                f"    except Exception:",
+                f"        pass",
+                f"if {pkg_name!r} not in _pycc_sys.modules:",
+                f"    _pkg = _pycc_types.ModuleType({pkg_name!r})",
+                f"    _pkg.__path__ = []",
+                f"    _pkg.__package__ = {pkg_name!r}",
+                f"    _pycc_sys.modules[{pkg_name!r}] = _pkg",
+            ]
+        else:
+            lines += [
+                f"if {pkg_name!r} not in _pycc_sys.modules:",
+                f"    _pkg = _pycc_types.ModuleType({pkg_name!r})",
+                "    _pkg.__path__ = []",
+                f"    _pkg.__package__ = {pkg_name!r}",
+                f"    _pycc_sys.modules[{pkg_name!r}] = _pkg",
+            ]
+        lines += [
+            f"_pkg = _pycc_sys.modules.get({pkg_name!r})",
+            "if _pkg is not None and not hasattr(_pkg, '__path__'):",
+            "    try:",
+            "        _pkg.__path__ = []",
+            "    except Exception:",
+            "        pass",
+        ]
+        if entry_basename == '__main__':
+            lines += [
+                f"_pycc_sys.modules.setdefault({(pkg_name + '.__main__')!r}, _pycc_sys.modules[__name__])",
+            ]
+        elif entry_basename:
+            lines += [
+                f"_pycc_sys.modules.setdefault({entry_basename!r}, _pycc_sys.modules[__name__])",
+                f"_pycc_sys.modules.setdefault({(pkg_name + '.' + entry_basename)!r}, _pycc_sys.modules[__name__])",
+            ]
+
+    return '\n'.join(lines) + '\n'
+
+
+def build_registry_source(sibling_names, pkg_name=None):
     """C file that registers sibling modules before Py_Initialize.
 
     Cython's --embed main calls PyImport_AppendInittab() for the entry
     module before initializing Python.  A constructor does the same for
     every sibling, so ordinary "import name" statements work at runtime.
+
+    When pkg_name is set, modules are also registered as pkg_name.<name> so
+    relative imports inside a bundled package work.
     """
     lines = ['#include <Python.h>', '']
     for name in sibling_names:
@@ -304,6 +376,12 @@ def build_registry_source(sibling_names):
     lines.append('static void pycc_append_inittab(void) {')
     for name in sibling_names:
         lines.append(f'    PyImport_AppendInittab("{name}", PyInit_{name});')
+        if pkg_name:
+            if name == '__init__':
+                lines.append(f'    PyImport_AppendInittab("{pkg_name}", PyInit_{name});')
+                lines.append(f'    PyImport_AppendInittab("{pkg_name}.__init__", PyInit_{name});')
+            else:
+                lines.append(f'    PyImport_AppendInittab("{pkg_name}.{name}", PyInit_{name});')
     lines.append('}')
     lines.append('')
     lines.append('#if defined(__GNUC__) || defined(__clang__)')
@@ -315,7 +393,7 @@ def build_registry_source(sibling_names):
     return '\n'.join(lines) + '\n'
 
 
-def prepare_bundle_modules(files, entry_file, entry_module_name, work_dir, as_so):
+def prepare_bundle_modules(files, entry_file, entry_module_name, work_dir, as_so, pkg_name):
     """Copy sources into work_dir and return (module_name, pyx_path, is_entry)."""
     modules = []
     seen = set()
@@ -341,6 +419,9 @@ def prepare_bundle_modules(files, entry_file, entry_module_name, work_dir, as_so
         if is_entry and as_so:
             source = inject_bootstrap(
                 source, build_so_bootstrap(siblings, entry_basename))
+        elif is_entry:
+            source = inject_bootstrap(
+                source, build_exe_bootstrap(pkg_name, entry_basename, '__init__' in siblings))
 
         pyx_path = pyx_path_for_module(work_dir, module_name)
         with open(pyx_path, 'w', encoding='utf-8') as f:
@@ -603,8 +684,9 @@ def compile_directory_bundle(input_dir, output, opt_level, other_flags,
         # -run always builds in work_dir (and ignores -o); it is deleted after.
         final_out = os.path.join(work_dir, default_module) if run else out_path
 
+        entry_module_name = out_module if as_so else '__pycc_entry__'
         modules = prepare_bundle_modules(
-            files, entry_file, out_module, work_dir, as_so)
+            files, entry_file, entry_module_name, work_dir, as_so, out_module)
         opt_flags = get_optimization_flags(opt_level, compiler_type)
 
         objects = []
@@ -625,7 +707,7 @@ def compile_directory_bundle(input_dir, output, opt_level, other_flags,
         if not as_so:
             registry_c = os.path.join(work_dir, 'pycc_registry.c')
             with open(registry_c, 'w', encoding='utf-8') as f:
-                f.write(build_registry_source(sibling_names))
+                f.write(build_registry_source(sibling_names, out_module))
             registry_o = os.path.join(work_dir, 'pycc_registry.o')
             compile_object(registry_c, registry_o, compiler, opt_flags,
                            py_include, other_flags, clang_extra)

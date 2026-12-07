@@ -12,7 +12,7 @@ def check_termux():
 
 check_termux()
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 DESCRIPTION = "Compile python to ELF (Only Termux)"
 
 setup(

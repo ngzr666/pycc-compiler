@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: pycc-compiler
-Version: 1.6.2
+Version: 1.6.3
 Summary: Compile python to ELF (Only Termux)
 Requires-Python: >=3.8
 License-File: LICENSE
