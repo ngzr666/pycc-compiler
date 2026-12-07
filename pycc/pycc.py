@@ -16,7 +16,7 @@ import tempfile
 import tokenize
 import sysconfig
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 DESCRIPTION = "Compile python to ELF (Only Termux)"
 
 RED = '\033[91m'
@@ -150,6 +150,22 @@ def sanitize_module_name(name):
     if not re.match(r'^[a-zA-Z_]', name):
         name = '_' + name
     return name
+
+
+def pyx_path_for_module(work_dir, module_name):
+    """Return a .pyx path that Cython will compile as module_name.
+
+    Cython treats a source file literally named '__init__.py(x)' as a package
+    initializer and derives the module name from the parent directory name.
+    In our temp builds that would produce a wrong init symbol on non-Windows.
+    Placing __init__.pyx inside a directory named '__init__' makes Cython emit
+    PyInit___init__.
+    """
+    if module_name == '__init__':
+        pkg_dir = os.path.join(work_dir, '__init__')
+        os.makedirs(pkg_dir, exist_ok=True)
+        return os.path.join(pkg_dir, '__init__.pyx')
+    return os.path.join(work_dir, f"{module_name}.pyx")
 
 def collect_directory_files(input_dir, include_c=True):
     """Source files directly inside input_dir (no recursion)."""
@@ -326,7 +342,7 @@ def prepare_bundle_modules(files, entry_file, entry_module_name, work_dir, as_so
             source = inject_bootstrap(
                 source, build_so_bootstrap(siblings, entry_basename))
 
-        pyx_path = os.path.join(work_dir, f"{module_name}.pyx")
+        pyx_path = pyx_path_for_module(work_dir, module_name)
         with open(pyx_path, 'w', encoding='utf-8') as f:
             f.write(source)
         modules.append((module_name, pyx_path, is_entry))
@@ -698,7 +714,7 @@ def compile_to_so(input_file, output, opt_level, other_flags, site_install, clan
             if not is_valid_module_name(module_name):
                 module_name = os.path.splitext(os.path.basename(input_file))[0]
             
-            module_pyx = os.path.join(work_dir, f"{module_name}.pyx")
+            module_pyx = pyx_path_for_module(work_dir, module_name)
             shutil.copy2(input_file, module_pyx)
             
             out_file = os.path.join(work_dir, f"{module_name}.c")
@@ -761,7 +777,7 @@ def compile_executable(input_file, output, opt_level, other_flags, run, script_a
     try:
         if file_ext in ['.py', '.pyx']:
             base_name = os.path.splitext(os.path.basename(input_file))[0]
-            pyx_file = os.path.join(work_dir, f"{base_name}.pyx")
+            pyx_file = pyx_path_for_module(work_dir, base_name)
             shutil.copy2(input_file, pyx_file)
             
             out_file = os.path.join(work_dir, f"{base_name}.c")
